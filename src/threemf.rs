@@ -60,6 +60,27 @@ impl Mesh {
         self.triangles.push(if flip { [a, c, b] } else { [a, b, c] });
     }
 
+    /// Moves the mesh so its footprint is centred on the origin; returns the old centre.
+    fn recenter(&mut self) -> [f32; 2] {
+        let mut low = [f32::MAX; 2];
+        let mut high = [f32::MIN; 2];
+        for vertex in &self.vertices {
+            for axis in 0..2 {
+                low[axis] = low[axis].min(vertex[axis]);
+                high[axis] = high[axis].max(vertex[axis]);
+            }
+        }
+        if self.vertices.is_empty() {
+            return [0.0; 2];
+        }
+        let center = [(low[0] + high[0]) / 2.0, (low[1] + high[1]) / 2.0];
+        for vertex in &mut self.vertices {
+            vertex[0] -= center[0];
+            vertex[1] -= center[1];
+        }
+        center
+    }
+
     /// Vertical wall from `a` to `b`; the outside faces to the right of the direction of travel.
     fn wall(
         &mut self,
@@ -195,6 +216,7 @@ pub fn build(bed: Dimensions, sheet: Sheet, models: &[Placed]) -> Result<Vec<u8>
         name: String,
         mesh: Mesh,
         plate: usize,
+        center: [f32; 2],
     }
     let mut parts = Vec::new();
     for (index, rects) in marks.iter().enumerate() {
@@ -202,6 +224,7 @@ pub fn build(bed: Dimensions, sheet: Sheet, models: &[Placed]) -> Result<Vec<u8>
             name: format!("Marca L {}", index + 1),
             mesh: prism(rects, quantize(MARK_HEIGHT), |point| point),
             plate: 0,
+            center: [0.0; 2],
         });
     }
     for model in models {
@@ -215,14 +238,19 @@ pub fn build(bed: Dimensions, sheet: Sheet, models: &[Placed]) -> Result<Vec<u8>
             name: model.design.name.clone(),
             mesh: prism(&rects, quantize(solid.size[2]), |point| model.point(point)),
             plate: 1,
+            center: [0.0; 2],
         });
+    }
+    // Like Bambu's own files: the mesh is centred on its object and the item carries the position.
+    for part in &mut parts {
+        part.center = part.mesh.recenter();
     }
 
     let mut model_xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <model unit=\"millimeter\" xml:lang=\"en-US\" \
          xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n\
-         <metadata name=\"Application\">BambuStudio-02.00.00.00</metadata>\n\
+         <metadata name=\"Application\">BambuStudio-01.10.00.00</metadata>\n\
          <metadata name=\"BambuStudio:3mfVersion\">1</metadata>\n\
          <resources>\n",
     );
@@ -247,10 +275,11 @@ pub fn build(bed: Dimensions, sheet: Sheet, models: &[Placed]) -> Result<Vec<u8>
     }
     model_xml.push_str("</resources>\n<build>\n");
     for (index, part) in parts.iter().enumerate() {
-        let shift = part.plate as f32 * plate_width;
+        let x = part.center[0] + part.plate as f32 * plate_width;
+        let y = part.center[1];
         let _ = writeln!(
             model_xml,
-            "<item objectid=\"{}\" transform=\"1 0 0 0 1 0 0 0 1 {shift:.4} 0 0\" printable=\"1\"/>",
+            "<item objectid=\"{}\" transform=\"1 0 0 0 1 0 0 0 1 {x:.4} {y:.4} 0\" printable=\"1\"/>",
             index + 1
         );
     }
@@ -296,11 +325,21 @@ pub fn build(bed: Dimensions, sheet: Sheet, models: &[Placed]) -> Result<Vec<u8>
         <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" \
         Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/>\n\
         </Relationships>\n";
+    // Without this file Bambu Studio loads the 3MF as plain geometry: it ignores the
+    // plates and re-arranges the objects. It also fixes the bed size the plate gap is based on.
+    let [width, depth, height] = bed.0;
+    let project = format!(
+        "{{\n  \"name\": \"project_settings\",\n  \"from\": \"project\",\n  \
+         \"version\": \"01.10.00.00\",\n  \"printer_technology\": \"FFF\",\n  \
+         \"printable_area\": [\"0x0\", \"{width}x0\", \"{width}x{depth}\", \"0x{depth}\"],\n  \
+         \"printable_height\": \"{height}\",\n  \"filament_colour\": [\"#FFFFFF\"]\n}}\n"
+    );
     zip(&[
         ("[Content_Types].xml", CONTENT_TYPES.as_bytes()),
         ("_rels/.rels", RELATIONSHIPS.as_bytes()),
         ("3D/3dmodel.model", model_xml.as_bytes()),
         ("Metadata/model_settings.config", settings.as_bytes()),
+        ("Metadata/project_settings.config", project.as_bytes()),
     ])
     .map_err(|error| format!("No se pudo preparar el 3MF: {error}"))
 }
@@ -474,6 +513,8 @@ mod tests {
         let data = build(bed, sheet([0.0; 2]), &[fixture([60.0, 60.0])]).unwrap();
         assert_eq!(&data[..4], b"PK\x03\x04");
         assert_eq!(&data[data.len() - 22..][..4], b"PK\x05\x06");
+        let name = b"Metadata/project_settings.config";
+        assert!(data.windows(name.len()).any(|window| window == name));
         let marks = mark_rects(bed, sheet([0.0; 2])).unwrap();
         assert_eq!(marks.len(), 2);
         assert_closed(&prism(&marks[0], quantize(MARK_HEIGHT), |point| point));
