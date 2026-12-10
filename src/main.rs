@@ -4,6 +4,7 @@ mod app;
 mod bed;
 mod editor;
 mod keychain;
+mod threemf;
 mod transfer;
 
 use eframe::egui;

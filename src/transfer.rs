@@ -15,6 +15,7 @@ use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref};
 use crate::{
     app::{ERROR, MUTED, action, focus_ring, measurement, primary_button},
     bed::{Dimensions, Placed, position_is_free},
+    threemf,
 };
 
 const POINTS_PER_MM: f32 = 72.0 / 25.4;
@@ -156,8 +157,13 @@ pub struct Transfer {
     mirrored: bool,
     marks_on_far_edge: bool,
     path: String,
-    saving: Option<Receiver<Result<Option<PathBuf>, String>>>,
-    message: Option<Result<PathBuf, String>>,
+    saving: Option<Receiver<Result<Option<Saved>, String>>>,
+    message: Option<Result<Saved, String>>,
+}
+
+struct Saved {
+    pdf: PathBuf,
+    three_mf: Result<PathBuf, String>,
 }
 
 impl Default for Transfer {
@@ -215,8 +221,11 @@ impl Transfer {
         }
         ui.heading("Hoja de transfer");
         ui.label(
-            RichText::new("El PDF imprime las dos marcas en L en un mismo lado corto.")
-                .color(MUTED),
+            RichText::new(
+                "El PDF imprime las dos marcas en L en un mismo lado corto. \
+                 El 3MF trae dos placas: las marcas en L primero y los llaveros después.",
+            )
+            .color(MUTED),
         );
         let response = egui::ComboBox::from_label("Papel")
             .selected_text(self.paper.label())
@@ -267,17 +276,24 @@ impl Transfer {
         if let Err(error) = &validation {
             ui.label(RichText::new(error).color(ERROR));
         }
+        if validation.is_ok()
+            && let Err(error) = threemf::mark_rects(bed, sheet)
+        {
+            ui.label(
+                RichText::new(format!("{error} Se exportará el PDF, pero no el 3MF.")).color(ERROR),
+            );
+        }
         let enabled = self.saving.is_none() && validation.is_ok();
-        let save = ui.add_enabled(enabled, primary_button("Exportar PDF…"));
+        let save = ui.add_enabled(enabled, primary_button("Exportar PDF y 3MF…"));
         focus_ring(ui, &save, 5);
         if save.clicked() {
-            self.export(ui.ctx(), sheet, models.to_vec(), None);
+            self.export(ui.ctx(), bed, sheet, models.to_vec(), None);
         }
         let label = ui.label(RichText::new("O guarda en una ruta").color(MUTED));
         let field = ui
             .add(
                 TextEdit::singleline(&mut self.path)
-                    .hint_text("Ruta completa del PDF")
+                    .hint_text("Ruta completa del PDF (el 3MF usa el mismo nombre)")
                     .desired_width(f32::INFINITY)
                     .min_size(vec2(0.0, 40.0)),
             )
@@ -291,18 +307,26 @@ impl Transfer {
         let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
         if enabled && !self.path.trim().is_empty() && (save_path.clicked() || enter) {
             let path = PathBuf::from(self.path.trim().trim_matches('"'));
-            self.export(ui.ctx(), sheet, models.to_vec(), Some(path));
+            self.export(ui.ctx(), bed, sheet, models.to_vec(), Some(path));
         }
         if self.saving.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Preparando el PDF…");
+                ui.label("Preparando el PDF y el 3MF…");
             });
         }
         if let Some(message) = &self.message {
             match message {
-                Ok(path) => {
-                    ui.label(format!("PDF guardado en {}", path.display()));
+                Ok(saved) => {
+                    ui.label(format!("PDF guardado en {}", saved.pdf.display()));
+                    match &saved.three_mf {
+                        Ok(path) => {
+                            ui.label(format!("3MF guardado en {}", path.display()));
+                        }
+                        Err(error) => {
+                            ui.label(RichText::new(format!("Sin 3MF: {error}")).color(ERROR));
+                        }
+                    }
                 }
                 Err(error) => {
                     ui.label(RichText::new(error).color(ERROR));
@@ -317,6 +341,7 @@ impl Transfer {
     fn export(
         &mut self,
         ctx: &egui::Context,
+        bed: Dimensions,
         sheet: Sheet,
         models: Vec<Placed>,
         path: Option<PathBuf>,
@@ -326,17 +351,33 @@ impl Transfer {
         self.message = None;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = send.send(save_pdf(sheet, &models, path));
+            let _ = send.send(save_pdf(bed, sheet, &models, path));
             ctx.request_repaint();
         });
     }
 }
 
+fn write_file(path: &Path, data: &[u8], overwrite: bool) -> io::Result<()> {
+    let folder = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(folder)?;
+    file.write_all(data)?;
+    if overwrite {
+        file.persist(path)?;
+    } else {
+        file.persist_noclobber(path)?;
+    }
+    Ok(())
+}
+
 fn save_pdf(
+    bed: Dimensions,
     sheet: Sheet,
     models: &[Placed],
     path: Option<PathBuf>,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<Saved>, String> {
     let overwrite = path.is_none();
     let Some(path) = path.or_else(|| {
         rfd::FileDialog::new()
@@ -356,21 +397,7 @@ fn save_pdf(
     } else {
         path.with_extension("pdf")
     };
-    let folder = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let write = || -> io::Result<()> {
-        let data = pdf(sheet, models)?;
-        let mut file = tempfile::NamedTempFile::new_in(folder)?;
-        file.write_all(&data)?;
-        if overwrite {
-            file.persist(&path)?;
-        } else {
-            file.persist_noclobber(&path)?;
-        }
-        Ok(())
-    };
+    let write = || -> io::Result<()> { write_file(&path, &pdf(sheet, models)?, overwrite) };
     write().map_err(|error| {
         if error.kind() == io::ErrorKind::AlreadyExists {
             "Ya existe un PDF en esa ruta. Escribe otro nombre o usa el diálogo de exportación."
@@ -379,7 +406,22 @@ fn save_pdf(
             format!("No se pudo guardar el PDF: {error}")
         }
     })?;
-    Ok(Some(path))
+    let three_mf_path = path.with_extension("3mf");
+    let three_mf = threemf::build(bed, sheet, models).and_then(|data| {
+        write_file(&three_mf_path, &data, overwrite)
+            .map(|()| three_mf_path.clone())
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    "ya existe un 3MF con ese nombre.".into()
+                } else {
+                    format!("no se pudo guardar el 3MF: {error}")
+                }
+            })
+    });
+    Ok(Some(Saved {
+        pdf: path,
+        three_mf,
+    }))
 }
 
 fn pdf(sheet: Sheet, models: &[Placed]) -> io::Result<Vec<u8>> {
