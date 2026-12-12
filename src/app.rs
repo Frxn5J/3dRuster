@@ -9,6 +9,7 @@ use crate::{
         available_position, position_is_free, rotated_size,
     },
     editor::Editor,
+    orca::{self, Library},
     transfer::{Sheet, Transfer},
 };
 
@@ -33,6 +34,9 @@ pub struct Ruster {
     placement_error: Option<&'static str>,
     transfer_open: bool,
     transfer: Transfer,
+    orca: Library,
+    orca_filter: String,
+    orca_choice: Option<String>,
 }
 
 struct BedDrag {
@@ -44,11 +48,21 @@ struct BedDrag {
 impl Ruster {
     pub fn new(context: &eframe::CreationContext<'_>) -> Self {
         configure_style(&context.egui_ctx);
+        let orca = orca::load();
+        let active = orca
+            .active()
+            .map(|printer| (printer.name.clone(), printer.bed));
+        // Measures saved in an earlier session win; on first launch use the printer
+        // that is active in OrcaSlicer.
         let dimensions = context
             .storage
             .and_then(|storage| eframe::get_value::<Dimensions>(storage, STORAGE_KEY))
             .filter(|dimensions| dimensions.is_valid())
+            .or_else(|| active.as_ref().map(|(_, bed)| Dimensions(*bed)))
             .unwrap_or_default();
+        let orca_choice = active
+            .filter(|(_, bed)| *bed == dimensions.0)
+            .map(|(name, _)| name);
         Self {
             dimensions,
             fields: dimensions.0.map(number),
@@ -61,6 +75,97 @@ impl Ruster {
             placement_error: None,
             transfer_open: false,
             transfer: Transfer::default(),
+            orca,
+            orca_filter: String::new(),
+            orca_choice,
+        }
+    }
+
+    fn use_printer(&mut self, name: String, bed: [f32; 3]) {
+        self.orca_choice = Some(name);
+        self.dimensions = Dimensions(bed);
+        self.fields = bed.map(number);
+        self.camera.fit();
+    }
+
+    fn orca_printers(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new("Impresora de OrcaSlicer").strong());
+        if self.orca.printers.is_empty() {
+            let note = if self.orca.folder.is_some() {
+                "No se encontraron impresoras en la configuración de OrcaSlicer."
+            } else {
+                "No se encontró OrcaSlicer en este equipo."
+            };
+            ui.label(RichText::new(note).color(MUTED));
+        } else {
+            // The choice only counts while the measures still match it.
+            let chosen = self
+                .orca_choice
+                .as_deref()
+                .and_then(|name| self.orca.find(name))
+                .filter(|printer| printer.bed == self.dimensions.0)
+                .map(|printer| printer.name.as_str());
+            let mut picked = None;
+            ui.scope(|ui| {
+                ui.spacing_mut().interact_size.y = 44.0;
+                let combo = egui::ComboBox::from_id_salt("orca-printer")
+                    .selected_text(chosen.unwrap_or("Elegir impresora…"))
+                    .width(ui.available_width())
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show_ui(ui, |ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut self.orca_filter)
+                                .hint_text("Buscar…")
+                                .desired_width(f32::INFINITY),
+                        );
+                        let needle = self.orca_filter.to_lowercase();
+                        ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                            for printer in self
+                                .orca
+                                .printers
+                                .iter()
+                                .filter(|printer| printer.name.to_lowercase().contains(&needle))
+                            {
+                                let [x, y, z] = printer.bed.map(number);
+                                let label = format!("{} · {x} × {y} × {z}", printer.name);
+                                let current = Some(printer.name.as_str()) == chosen;
+                                if ui.selectable_label(current, label).clicked() {
+                                    picked = Some((printer.name.clone(), printer.bed));
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
+                focus_ring(ui, &combo.response, 5);
+            });
+            if let Some((name, bed)) = picked {
+                self.use_printer(name, bed);
+                self.orca_filter.clear();
+            }
+            if let Some(active) = self
+                .orca
+                .active()
+                .filter(|printer| printer.bed != self.dimensions.0)
+            {
+                let (name, bed) = (active.name.clone(), active.bed);
+                let button = ui.add(
+                    Button::new(format!("Usar la activa: {name}"))
+                        .min_size(vec2(ui.available_width(), 44.0)),
+                );
+                focus_ring(ui, &button, 5);
+                if button.clicked() {
+                    self.use_printer(name, bed);
+                }
+            }
+        }
+        if !self.orca.unreadable.is_empty() {
+            ui.label(
+                RichText::new(format!(
+                    "No se pudo leer: {}. Puede ser de otra versión de OrcaSlicer.",
+                    self.orca.unreadable.join(", ")
+                ))
+                .color(ERROR),
+            );
         }
     }
 
@@ -295,6 +400,10 @@ impl Ruster {
                 ui.heading(RichText::new("Dimensiones").size(23.0));
                 ui.label(RichText::new("Introduce las medidas de tu impresora.").color(MUTED));
                 ui.add_space(13.0);
+                self.orca_printers(ui);
+                ui.add_space(13.0);
+                ui.separator();
+                ui.add_space(8.0);
 
                 for (index, title) in ["Ancho (X)", "Fondo (Y)", "Altura útil (Z)"]
                     .into_iter()
